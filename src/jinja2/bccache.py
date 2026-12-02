@@ -166,12 +166,24 @@ class BytecodeCache:
         name: str,
         filename: str | None,
         source: str,
+        extra_checksum: str | None = None,
     ) -> Bucket:
         """Return a cache bucket for the given template.  All arguments are
-        mandatory but filename may be `None`.
+        mandatory but filename may be `None`.  If `extra_checksum` is
+        given, for example a fingerprint of the templates referenced by
+        the source, it is mixed into the bucket checksum so that cached
+        bytecode is invalidated when a referenced template changes even
+        if this template's own source is unchanged.
+
+        .. versionchanged:: 3.2
+            Added the ``extra_checksum`` parameter.
         """
         key = self.get_cache_key(name, filename)
         checksum = self.get_source_checksum(source)
+
+        if extra_checksum is not None:
+            checksum = sha1(f"{checksum}|{extra_checksum}".encode()).hexdigest()
+
         bucket = Bucket(environment, key, checksum)
         self.load_bytecode(bucket)
         return bucket

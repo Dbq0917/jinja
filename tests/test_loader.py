@@ -1,6 +1,7 @@
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -156,6 +157,61 @@ class TestFileSystemLoader:
         os.utime(self.searchpath / "test.html", (time.time(), time.time()))
         tmpl3 = env.get_template("test.html")
         assert tmpl1 is not tmpl3
+
+    def test_invalidates_when_parent_template_changes(self, tmp_path):
+        (tmp_path / "base.html").write_text("base v1 {% block content %}{% endblock %}")
+        (tmp_path / "page.html").write_text(
+            '{% extends "base.html" %}{% block content %}page{% endblock %}'
+        )
+        (tmp_path / "unrelated.html").write_text("unrelated")
+        filesystem_loader = loaders.FileSystemLoader(str(tmp_path))
+
+        env = Environment(loader=filesystem_loader)
+        tmpl1 = env.get_template("page.html")
+        assert tmpl1.render() == "base v1 page"
+        assert env.get_template("page.html") is tmpl1
+
+        # An unrelated file changing must not trigger a reload.
+        (tmp_path / "unrelated.html").write_text("unrelated v2")
+        os.utime(tmp_path / "unrelated.html", (time.time(), time.time()))
+        assert env.get_template("page.html") is tmpl1
+
+        # Changing the parent template invalidates the child.
+        (tmp_path / "base.html").write_text("base v2 {% block content %}{% endblock %}")
+        os.utime(tmp_path / "base.html", (time.time(), time.time()))
+        tmpl2 = env.get_template("page.html")
+        assert tmpl2 is not tmpl1
+        assert tmpl2.render() == "base v2 page"
+
+    def test_rebuilds_missing_dependency_manifest(self, tmp_path):
+        (tmp_path / "base.html").write_text("base {% block content %}{% endblock %}")
+        (tmp_path / "page.html").write_text(
+            '{% extends "base.html" %}{% block content %}page{% endblock %}'
+        )
+        filesystem_loader = loaders.FileSystemLoader(str(tmp_path))
+
+        env = Environment(loader=filesystem_loader)
+        tmpl = env.get_template("page.html")
+
+        manifest_path = filesystem_loader._get_manifest_path(tmpl.filename)
+        if manifest_path is None:
+            pytest.skip("no writable manifest directory available")
+
+        assert os.path.isfile(manifest_path)
+
+        # Corrupt the manifest by hand.  It must be rebuilt in place
+        # without dropping the cached template.
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            f.write("{ not valid json")
+
+        assert tmpl.is_up_to_date
+
+        with open(manifest_path, encoding="utf-8") as f:
+            data = json.load(f)
+
+        assert tmpl.filename in data["files"]
+        assert str(tmp_path / "base.html") in data["files"]
+        assert env.get_template("page.html") is tmpl
 
     @pytest.mark.parametrize(
         ("encoding", "expect"),

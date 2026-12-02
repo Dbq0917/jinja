@@ -620,6 +620,22 @@ class Environment:
         """Internal parsing function used by `parse` and `compile`."""
         return Parser(self, source, name, filename).parse()
 
+    def _get_static_dependencies(self, source: str) -> list[str]:
+        """Parse ``source`` and return the names of the templates it
+        statically references through ``extends``, ``include``, ``import``
+        and ``from ... import`` tags.  Dynamic references cannot be tracked
+        and are skipped.  If the source cannot be parsed an empty list is
+        returned, since the regular compile step will report the error.
+        """
+        from . import meta
+
+        try:
+            ast = self.parse(source)
+        except TemplateSyntaxError:
+            return []
+
+        return [ref for ref in meta.find_referenced_templates(ast) if ref is not None]
+
     def lex(
         self,
         source: str,

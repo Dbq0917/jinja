@@ -13,6 +13,13 @@ Unreleased
 -   Use modern packaging metadata with ``pyproject.toml`` instead of ``setup.cfg``.
     :pr:`1793`
 -   Use ``flit_core`` instead of ``setuptools`` as build backend.
+-   ``FileSystemLoader`` tracks templates referenced through ``extends``,
+    ``include``, ``import``, and ``from ... import`` tags. The references
+    and their nanosecond modification times are recorded in a sidecar
+    manifest, so the environment cache and the bytecode cache are
+    invalidated when a referenced template changes, not only when the
+    top-level template changes. A missing or corrupted manifest is
+    rebuilt without affecting the rest of the cache.
 
 
 Version 3.1.6

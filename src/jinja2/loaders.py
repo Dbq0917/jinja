@@ -3,13 +3,16 @@ sources.
 """
 
 import importlib.util
+import json
 import os
 import posixpath
 import sys
+import tempfile
 import typing as t
 import weakref
 import zipimport
 from collections import abc
+from functools import lru_cache
 from hashlib import sha1
 from importlib import import_module
 from types import ModuleType
@@ -37,6 +40,27 @@ def split_template_path(template: str) -> list[str]:
         elif piece and piece != ".":
             pieces.append(piece)
     return pieces
+
+
+@lru_cache(maxsize=1)
+def _get_manifest_dir() -> str | None:
+    """Return the directory used to store dependency manifests, or `None`
+    if no writable location is available.  Manifests are advisory, so any
+    failure here only means dependencies are tracked in memory.
+    """
+    tmpdir = tempfile.gettempdir()
+
+    if hasattr(os, "getuid"):
+        tmpdir = os.path.join(tmpdir, f"_jinja2-manifests-{os.getuid()}")
+    else:
+        tmpdir = os.path.join(tmpdir, "_jinja2-manifests")
+
+    try:
+        os.makedirs(tmpdir, exist_ok=True)
+    except OSError:
+        return None
+
+    return tmpdir
 
 
 class BaseLoader:
@@ -104,6 +128,19 @@ class BaseLoader:
         """
         raise TypeError("this loader cannot iterate over all templates")
 
+    def get_cache_fingerprint(
+        self, environment: "Environment", name: str, source: str
+    ) -> str | None:
+        """Return extra validation material for the bytecode cache that
+        covers templates referenced by the given source, or `None` if the
+        loader does not track dependencies.  The returned value is mixed
+        into the cache checksum so that a change to a referenced template
+        invalidates the cached bytecode of the templates that use it.
+
+        .. versionadded:: 3.2
+        """
+        return None
+
     @internalcode
     def load(
         self,
@@ -129,7 +166,8 @@ class BaseLoader:
         # bytecode cache configured.
         bcc = environment.bytecode_cache
         if bcc is not None:
-            bucket = bcc.get_bucket(environment, name, filename, source)
+            fingerprint = self.get_cache_fingerprint(environment, name, source)
+            bucket = bcc.get_bucket(environment, name, filename, source, fingerprint)
             code = bucket.code
 
         # if we don't have code so far (not cached, no longer up to
@@ -174,6 +212,13 @@ class FileSystemLoader(BaseLoader):
 
     .. versionchanged:: 2.8
         Added the ``followlinks`` parameter.
+
+    .. versionchanged:: 3.2
+        Templates referenced through ``extends``, ``include``, ``import``
+        and ``from ... import`` tags participate in cache invalidation.
+        The references are recorded together with nanosecond modification
+        times in a sidecar manifest, so changes to a parent or included
+        template reload the templates that depend on it.
     """
 
     def __init__(
@@ -191,9 +236,7 @@ class FileSystemLoader(BaseLoader):
         self.encoding = encoding
         self.followlinks = followlinks
 
-    def get_source(
-        self, environment: "Environment", template: str
-    ) -> tuple[str, str, t.Callable[[], bool]]:
+    def _find_template_path(self, template: str) -> str:
         pieces = split_template_path(template)
 
         for searchpath in self.searchpath:
@@ -202,28 +245,183 @@ class FileSystemLoader(BaseLoader):
             filename = posixpath.join(searchpath, *pieces)
 
             if os.path.isfile(filename):
-                break
-        else:
-            plural = "path" if len(self.searchpath) == 1 else "paths"
-            paths_str = ", ".join(repr(p) for p in self.searchpath)
-            raise TemplateNotFound(
-                template,
-                f"{template!r} not found in search {plural}: {paths_str}",
-            )
+                return filename
+
+        plural = "path" if len(self.searchpath) == 1 else "paths"
+        paths_str = ", ".join(repr(p) for p in self.searchpath)
+        raise TemplateNotFound(
+            template,
+            f"{template!r} not found in search {plural}: {paths_str}",
+        )
+
+    def _candidate_paths(self, template: str) -> list[str]:
+        """Return the paths a missing template could appear at, so that
+        creating the file later is detected as a change.
+        """
+        try:
+            pieces = split_template_path(template)
+        except TemplateNotFound:
+            return []
+
+        return [
+            os.path.normpath(posixpath.join(searchpath, *pieces))
+            for searchpath in self.searchpath
+        ]
+
+    def _build_manifest(
+        self,
+        environment: "Environment",
+        name: str,
+        filename: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, int | None]:
+        """Collect the template file and every file it references,
+        directly or transitively, mapped to their modification time in
+        nanoseconds (`None` if the file does not exist).  Only known
+        references are resolved, the search path is never scanned.
+        """
+        files: dict[str, int | None] = {}
+        visited: set[str] = set()
+        stack = [name]
+
+        while stack:
+            current = stack.pop()
+            current_source: str | None = None
+
+            if current == name and filename is not None:
+                resolved = filename
+                current_source = source
+            else:
+                try:
+                    resolved = os.path.normpath(self._find_template_path(current))
+                except TemplateNotFound:
+                    for candidate in self._candidate_paths(current):
+                        files.setdefault(candidate, None)
+                    continue
+
+                if current == name:
+                    current_source = source
+
+            if resolved in visited:
+                continue
+
+            visited.add(resolved)
+
+            try:
+                files[resolved] = os.stat(resolved).st_mtime_ns
+            except OSError:
+                files[resolved] = None
+                continue
+
+            if current_source is None:
+                try:
+                    with open(resolved, encoding=self.encoding) as f:
+                        current_source = f.read()
+                except OSError:
+                    continue
+
+            for ref in environment._get_static_dependencies(current_source):
+                stack.append(environment.join_path(ref, current))
+
+        return files
+
+    def _get_manifest_path(self, filename: str) -> str | None:
+        """Return the path of the sidecar manifest for a template file,
+        or `None` if no storage location is available.
+        """
+        directory = _get_manifest_dir()
+
+        if directory is None:
+            return None
+
+        key = sha1(filename.encode("utf-8")).hexdigest()
+        return os.path.join(directory, f"{key}.json")
+
+    def _store_manifest(
+        self, template: str, filename: str, files: dict[str, int | None]
+    ) -> str | None:
+        """Write the dependency manifest for a template and return the
+        manifest path, or `None` if the manifest could not be written.
+        """
+        path = self._get_manifest_path(filename)
+
+        if path is None:
+            return None
+
+        payload = {"version": 1, "template": template, "files": files}
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, sort_keys=True)
+        except OSError:
+            return None
+
+        return path
+
+    def _read_manifest(self, path: str) -> t.Any:
+        """Read and validate a sidecar manifest, returning `None` if it
+        is missing, unreadable, or malformed.  The manifest is never
+        deleted, a broken manifest is rebuilt by the caller instead.
+        """
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return None
+
+        if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+            return None
+
+        return data
+
+    def get_cache_fingerprint(
+        self, environment: "Environment", name: str, source: str
+    ) -> str | None:
+        manifest = self._build_manifest(environment, name, source=source)
+        payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        return sha1(payload.encode("utf-8")).hexdigest()
+
+    def get_source(
+        self, environment: "Environment", template: str
+    ) -> tuple[str, str, t.Callable[[], bool]]:
+        filename = os.path.normpath(self._find_template_path(template))
 
         with open(filename, encoding=self.encoding) as f:
             contents = f.read()
 
-        mtime = os.path.getmtime(filename)
+        recorded = self._build_manifest(environment, template, filename, contents)
+        mtime_ns = recorded.get(filename)
+        manifest_path = self._store_manifest(template, filename, recorded)
 
         def uptodate() -> bool:
             try:
-                return os.path.getmtime(filename) == mtime
+                if os.stat(filename).st_mtime_ns != mtime_ns:
+                    return False
             except OSError:
                 return False
 
-        # Use normpath to convert Windows altsep to sep.
-        return contents, os.path.normpath(filename), uptodate
+            # The sidecar manifest is expected to be readable.  If it is
+            # missing or was corrupted, rebuild and backfill it first,
+            # then judge against the state recorded at load time.  Only
+            # this template is affected, nothing is ever deleted.
+            if manifest_path is not None and self._read_manifest(manifest_path) is None:
+                rebuilt = self._build_manifest(
+                    environment, template, filename, contents
+                )
+                self._store_manifest(template, filename, rebuilt)
+
+            for path, old_mtime_ns in recorded.items():
+                try:
+                    new_mtime_ns: int | None = os.stat(path).st_mtime_ns
+                except OSError:
+                    new_mtime_ns = None
+
+                if new_mtime_ns != old_mtime_ns:
+                    return False
+
+            return True
+
+        return contents, filename, uptodate
 
     def list_templates(self) -> list[str]:
         found = set()
